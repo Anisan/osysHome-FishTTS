@@ -1,0 +1,72 @@
+{% extends "layouts/module_admin.html" %}
+{% block breadcrumb %}
+<li class="breadcrumb-item"><a href="FishTTS">FishTTS</a></li>
+{% endblock %}
+{% block module %}
+{% if status %}
+<div id="fishtts-status" class="alert alert-{{ status_type|default('info') }} alert-dismissible fade show" role="alert">
+    {{ status }}
+    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+</div>
+{% endif %}
+<form method="POST">
+    {{ form.hidden_tag() }}
+    <div class="mb-3">
+        {{ form.api_key.label(class="form-label") }}
+        {{ form.api_key(class="form-control", autocomplete="off") }}
+        <div class="form-text">API key from <a href="https://fish.audio" target="_blank" rel="noopener">fish.audio</a>. After saving, reopen this page to load voices.</div>
+    </div>
+    <div class="mb-3">
+        {{ form.model.label(class="form-label") }}
+        {{ form.model(class="form-select") }}
+    </div>
+    <div class="mb-3">
+        {{ form.voice.label(class="form-label") }}
+        {{ form.voice(class="form-select") }}
+        <div class="form-text">[My] — your voices; [Public] — Voice Library. Requires a valid API Key.</div>
+        <div class="mt-2">
+            <button type="submit" name="action" value="test" class="btn btn-outline-secondary btn-sm">Test voice</button>
+        </div>
+        {% if preview_url %}
+        <div class="mt-2">
+            <audio controls autoplay src="{{ preview_url }}" class="w-100"></audio>
+            <div class="form-text">Превью в браузере (настройки ещё можно не сохранять).</div>
+        </div>
+        {% endif %}
+    </div>
+    <div class="mb-3">
+        {{ form.language.label(class="form-label") }}
+        {{ form.language(class="form-select") }}
+        <div class="form-text">Used for text normalization (numbers, dates). Does not change the voice accent.</div>
+    </div>
+    <div class="mb-3">
+        {{ form.speed.label(class="form-label") }}
+        {{ form.speed(class="form-control", step="0.1", min="0.5", max="2.0") }}
+        <div class="form-text">Speech speed multiplier (0.5–2.0). Default 1.0.</div>
+    </div>
+    <div class="mb-3">
+        {{ form.volume.label(class="form-label") }}
+        {{ form.volume(class="form-control", step="1", min="-20", max="20") }}
+        <div class="form-text">Prosody volume (−20…20). Default 0.</div>
+    </div>
+    <button type="submit" name="action" value="save" class="btn btn-primary">Submit</button>
+    <button type="submit" name="action" value="clear_cache" class="btn btn-outline-danger ms-2"
+            onclick="return confirm('Очистить кэш FishTTS?');">Clear cache</button>
+</form>
+{% if status and status_type == 'success' %}
+<script>
+(function () {
+    var el = document.getElementById('fishtts-status');
+    if (!el) return;
+    setTimeout(function () {
+        if (typeof bootstrap !== 'undefined' && bootstrap.Alert) {
+            bootstrap.Alert.getOrCreateInstance(el).close();
+        } else {
+            el.classList.remove('show');
+            setTimeout(function () { el.remove(); }, 150);
+        }
+    }, 3000);
+})();
+</script>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,288 @@
+import os
+import hashlib
+import time
+from flask import send_file, abort
+from app.authentication.handlers import handle_admin_required
+from app.core.main.BasePlugin import BasePlugin
+from plugins.FishTTS.forms.SettingForms import SettingsForm
+from plugins.FishTTS.services.voices import load_voice_choices
+from app.core.lib.common import playSound
+from app.core.lib.cache import saveToCache, findInCache, clearCache
+
+_PREVIEW_FILE = "admin_preview.mp3"
+
+
+class FishTTS(BasePlugin):
+
+    def __init__(self, app):
+        super().__init__(app, __name__)
+        self.title = "FishTTS"
+        self.description = "Text-to-Speech synthesis using Fish Audio API"
+        self.category = "App"
+        self.version = "0.2"
+        self.actions = ["say"]
+
+    def initialization(self):
+        pass
+
+    def route_preview(self):
+        """Отдача тестового MP3 только для админки (браузер)."""
+
+        @self.blueprint.route("/FishTTS/preview.mp3", methods=["GET"])
+        @handle_admin_required
+        def fish_tts_preview():
+            path = findInCache(_PREVIEW_FILE, self.name, False)
+            if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
+                abort(404)
+            return send_file(path, mimetype="audio/mpeg")
+
+    def admin(self, request):
+        settings = SettingsForm()
+        api_key = self.config.get("api_key", "")
+        current_voice = self.config.get("voice", "")
+        language = self.config.get("language", "ru")
+
+        status = None
+        status_type = "info"
+        preview_url = None
+
+        if request.method == "POST":
+            api_key_form = request.form.get("api_key") or api_key
+            language_form = request.form.get("language", language)
+            voice_form = request.form.get("voice") or current_voice
+            settings.voice.choices = load_voice_choices(
+                api_key_form,
+                language=language_form,
+                current_voice=voice_form,
+            )
+        else:
+            settings.voice.choices = load_voice_choices(
+                api_key,
+                language=language,
+                current_voice=current_voice,
+            )
+
+        if request.method == "GET":
+            settings.api_key.data = api_key
+            settings.model.data = self.config.get("model", "s3-pro-free")
+            settings.voice.data = current_voice
+            settings.language.data = language
+            settings.speed.data = float(self.config.get("speed", 1.0))
+            settings.volume.data = float(self.config.get("volume", 0.0))
+        else:
+            action = request.form.get("action", "save")
+            if action == "clear_cache":
+                # очистка кэша без сохранения настроек; CSRF через форму
+                try:
+                    from flask_wtf.csrf import validate_csrf
+
+                    validate_csrf(request.form.get("csrf_token"))
+                    status, status_type = self._clear_audio_cache()
+                except Exception as e:
+                    self.logger.warning("Очистка кэша: %s", e)
+                    status = f"Ошибка очистки кэша: {e}"
+                    status_type = "danger"
+                # оставить значения формы как в POST (без сохранения)
+                settings.api_key.data = request.form.get("api_key", api_key)
+                settings.model.data = request.form.get(
+                    "model", self.config.get("model", "s3-pro-free")
+                )
+                settings.voice.data = request.form.get("voice", current_voice)
+                settings.language.data = request.form.get("language", language)
+                try:
+                    settings.speed.data = float(
+                        request.form.get("speed") or self.config.get("speed", 1.0)
+                    )
+                except (TypeError, ValueError):
+                    settings.speed.data = 1.0
+                try:
+                    settings.volume.data = float(
+                        request.form.get("volume")
+                        if request.form.get("volume") not in (None, "")
+                        else self.config.get("volume", 0.0)
+                    )
+                except (TypeError, ValueError):
+                    settings.volume.data = 0.0
+                settings.voice.choices = load_voice_choices(
+                    settings.api_key.data or api_key,
+                    language=settings.language.data or language,
+                    current_voice=settings.voice.data or current_voice,
+                )
+            elif settings.validate_on_submit():
+                if action == "test":
+                    # без saveConfig — тест по значениям формы
+                    status, status_type, preview_url = self._test_voice_preview(
+                        api_key=settings.api_key.data,
+                        model=settings.model.data,
+                        voice=settings.voice.data,
+                        language=settings.language.data or "",
+                        speed=float(settings.speed.data or 1.0),
+                        volume=float(
+                            settings.volume.data
+                            if settings.volume.data is not None
+                            else 0.0
+                        ),
+                    )
+                    # оставить в форме выбранные (ещё не сохранённые) значения
+                    settings.voice.choices = load_voice_choices(
+                        settings.api_key.data,
+                        language=settings.language.data or None,
+                        current_voice=settings.voice.data,
+                    )
+                else:
+                    self.config["api_key"] = settings.api_key.data
+                    self.config["model"] = settings.model.data
+                    self.config["voice"] = settings.voice.data
+                    self.config["language"] = settings.language.data or ""
+                    self.config["speed"] = float(settings.speed.data or 1.0)
+                    self.config["volume"] = float(
+                        settings.volume.data
+                        if settings.volume.data is not None
+                        else 0.0
+                    )
+                    self.saveConfig()
+                    settings.voice.choices = load_voice_choices(
+                        self.config["api_key"],
+                        language=self.config.get("language") or None,
+                        current_voice=self.config.get("voice"),
+                    )
+                    settings.voice.data = self.config.get("voice", "")
+                    status = "Settings saved"
+                    status_type = "success"
+
+        content = {
+            "form": settings,
+            "status": status,
+            "status_type": status_type,
+            "preview_url": preview_url,
+        }
+        return self.render("main_ftts.html", content)
+
+    def _clear_audio_cache(self):
+        """Удалить каталог кэша FishTTS (синтез + превью)."""
+        from app.core.lib.cache import getCacheDir
+
+        cache_dir = os.path.join(getCacheDir(), self.name)
+        if not os.path.isdir(cache_dir):
+            return "Кэш FishTTS уже пуст", "info"
+        clearCache(self.name)
+        return "Кэш FishTTS очищен", "success"
+
+    def _test_voice_preview(
+        self, *, api_key, model, voice, language, speed, volume
+    ):
+        """Синтез в кэш и URL для <audio> в админке (не через say/playSound)."""
+        if not api_key:
+            return "API Key не задан", "danger", None
+        if not voice:
+            return "Выберите голос", "danger", None
+
+        lang = (language or "ru").lower()
+        if lang.startswith("ru"):
+            message = "Проверка голоса Fish Audio."
+        else:
+            message = "Fish Audio voice test."
+
+        audio_data = self._synthesize(
+            message,
+            api_key=api_key,
+            model=model,
+            voice=voice,
+            language=language or None,
+            speed=speed,
+            volume=volume,
+        )
+        if not audio_data:
+            return "Ошибка синтеза — смотрите лог FishTTS", "danger", None
+
+        saveToCache(_PREVIEW_FILE, audio_data, self.name, False)
+        url = f"/FishTTS/preview.mp3?t={int(time.time())}"
+        return f"Превью готово (voice={voice})", "success", url
+
+    def _synthesize(
+        self, message, *, api_key, model, voice, language, speed, volume
+    ):
+        """Запрос к Fish Audio TTS. Возвращает bytes или None."""
+        try:
+            from fishaudio import FishAudio, TTSConfig
+            from fishaudio.types import Prosody
+        except ImportError:
+            self.logger.error(
+                "fish-audio-sdk не установлен. Выполните: pip install fish-audio-sdk"
+            )
+            return None
+
+        try:
+            client = FishAudio(api_key=api_key)
+            kwargs = {
+                "text": message,
+                "format": "mp3",
+                "model": model,
+                "reference_id": voice,
+                "speed": speed,
+                "config": TTSConfig(prosody=Prosody(speed=speed, volume=volume)),
+            }
+            if language:
+                kwargs["language"] = language
+            audio_data = client.tts.convert(**kwargs)
+            if not audio_data:
+                self.logger.error("FishTTS: пустой ответ TTS")
+                return None
+            return audio_data
+        except Exception as e:
+            self.logger.exception(f"{type(e).__name__}: {e}")
+            return None
+
+    def say(self, message, level=0, args=None):
+        """Синтез и воспроизведение через playSound. Возвращает True при успехе."""
+        from app.core.lib.common import destination_matches
+
+        if not destination_matches(args, self.name, "house", "speakers", "home"):
+            return False
+
+        api_key = self.config.get("api_key", "")
+        voice = self.config.get("voice", "")
+        if not api_key:
+            self.logger.error("FishTTS: не задан API Key")
+            return False
+        if not voice:
+            self.logger.error("FishTTS: не выбран голос (voice)")
+            return False
+
+        model = self.config.get("model", "s3-pro-free")
+        language = self.config.get("language", "ru") or None
+        try:
+            speed = float(self.config.get("speed", 1.0))
+        except (TypeError, ValueError):
+            speed = 1.0
+        try:
+            volume = float(self.config.get("volume", 0.0))
+        except (TypeError, ValueError):
+            volume = 0.0
+
+        cache_key = f"{model}_{voice}_{language or 'auto'}_{speed}_{volume}_{message}"
+        hash_name = hashlib.md5(cache_key.encode("utf-8")).hexdigest()
+        file_name = hash_name + ".mp3"
+
+        cached_file_name = findInCache(file_name, self.name, True)
+
+        if not cached_file_name or os.path.getsize(cached_file_name) == 0:
+            audio_data = self._synthesize(
+                message,
+                api_key=api_key,
+                model=model,
+                voice=voice,
+                language=language,
+                speed=speed,
+                volume=volume,
+            )
+            if not audio_data:
+                return False
+            res = saveToCache(file_name, audio_data, self.name, True)
+            self.logger.debug(f"Аудио сохранено в кэш: {res}")
+
+        cached_file_name = findInCache(file_name, self.name, True)
+        if cached_file_name and os.path.getsize(cached_file_name) > 0:
+            playSound(cached_file_name, level, args)
+            return True
+        return False
