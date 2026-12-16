@@ -9,7 +9,7 @@
     <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
 </div>
 {% endif %}
-<form method="POST">
+<form id="fishtts-form" method="POST">
     {{ form.hidden_tag() }}
     <div class="mb-3">
         {{ form.api_key.label(class="form-label") }}
@@ -24,15 +24,14 @@
         {{ form.voice.label(class="form-label") }}
         {{ form.voice(class="form-select") }}
         <div class="form-text">[My] — your voices; [Public] — Voice Library. Requires a valid API Key.</div>
-        <div class="mt-2">
-            <button type="submit" name="action" value="test" class="btn btn-outline-secondary btn-sm">Test voice</button>
+        <div class="mt-2 d-flex align-items-center gap-2 flex-wrap">
+            <button type="button" id="fishtts-test-btn" class="btn btn-outline-secondary btn-sm">Test voice</button>
+            <span id="fishtts-test-msg" class="small d-none"></span>
         </div>
-        {% if preview_url %}
-        <div class="mt-2">
-            <audio controls autoplay src="{{ preview_url }}" class="w-100"></audio>
+        <div id="fishtts-preview-wrap" class="mt-2 d-none">
+            <audio id="fishtts-preview" controls class="w-100"></audio>
             <div class="form-text">Превью в браузере (настройки ещё можно не сохранять).</div>
         </div>
-        {% endif %}
     </div>
     <div class="mb-3">
         {{ form.language.label(class="form-label") }}
@@ -53,12 +52,71 @@
     <button type="submit" name="action" value="clear_cache" class="btn btn-outline-danger ms-2"
             onclick="return confirm('Очистить кэш FishTTS?');">Clear cache</button>
 </form>
-{% if status and status_type == 'success' %}
 <script>
 (function () {
-    var el = document.getElementById('fishtts-status');
-    if (!el) return;
+    var btn = document.getElementById('fishtts-test-btn');
+    var form = document.getElementById('fishtts-form');
+    var msg = document.getElementById('fishtts-test-msg');
+    var previewWrap = document.getElementById('fishtts-preview-wrap');
+    var audio = document.getElementById('fishtts-preview');
+    if (!btn || !form) return;
+
+    function setMsg(text, kind) {
+        if (!msg) return;
+        if (!text) {
+            msg.textContent = '';
+            msg.className = 'small d-none';
+            return;
+        }
+        msg.textContent = text;
+        msg.className = 'small ' + (kind === 'error' ? 'text-danger' : 'text-muted');
+    }
+
+    btn.addEventListener('click', function () {
+        var fd = new FormData(form);
+        btn.disabled = true;
+        setMsg('Синтез…', 'busy');
+
+        fetch('/FishTTS/test_voice', {
+            method: 'POST',
+            body: fd,
+            credentials: 'same-origin',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        })
+            .then(function (r) {
+                return r.json().then(function (data) {
+                    return { ok: r.ok, data: data };
+                });
+            })
+            .then(function (res) {
+                if (res.data && res.data.ok && res.data.preview_url) {
+                    setMsg('', '');
+                    if (previewWrap) previewWrap.classList.remove('d-none');
+                    if (audio) {
+                        audio.src = res.data.preview_url;
+                        audio.load();
+                        var p = audio.play();
+                        if (p && typeof p.catch === 'function') p.catch(function () {});
+                    }
+                } else {
+                    setMsg(
+                        (res.data && (res.data.error || res.data.message)) || 'Ошибка теста',
+                        'error'
+                    );
+                }
+            })
+            .catch(function (err) {
+                setMsg('Ошибка запроса: ' + err, 'error');
+            })
+            .finally(function () {
+                btn.disabled = false;
+            });
+    });
+
+    {% if status and status_type == 'success' %}
     setTimeout(function () {
+        var el = document.getElementById('fishtts-status');
+        if (!el) return;
         if (typeof bootstrap !== 'undefined' && bootstrap.Alert) {
             bootstrap.Alert.getOrCreateInstance(el).close();
         } else {
@@ -66,7 +124,7 @@
             setTimeout(function () { el.remove(); }, 150);
         }
     }, 3000);
+    {% endif %}
 })();
 </script>
-{% endif %}
 {% endblock %}

@@ -1,11 +1,12 @@
 import os
 import hashlib
 import time
-from flask import send_file, abort
+from flask import send_file, abort, jsonify, request
+from flask_wtf.csrf import validate_csrf
 from app.authentication.handlers import handle_admin_required
 from app.core.main.BasePlugin import BasePlugin
 from plugins.FishTTS.forms.SettingForms import SettingsForm
-from plugins.FishTTS.services.voices import load_voice_choices
+from plugins.FishTTS.services.voices import load_voice_choices, invalidate_voice_cache
 from app.core.lib.common import playSound
 from app.core.lib.cache import saveToCache, findInCache, clearCache
 
@@ -36,6 +37,43 @@ class FishTTS(BasePlugin):
                 abort(404)
             return send_file(path, mimetype="audio/mpeg")
 
+    def route_test_voice(self):
+        """AJAX-тест голоса по полям формы (без перезагрузки и без save)."""
+
+        @self.blueprint.route("/FishTTS/test_voice", methods=["POST"])
+        @handle_admin_required
+        def fish_tts_test_voice():
+            try:
+                validate_csrf(
+                    request.form.get("csrf_token")
+                    or request.headers.get("X-CSRFToken")
+                )
+            except Exception:
+                return jsonify(ok=False, error="CSRF error"), 400
+
+            try:
+                speed = float(request.form.get("speed") or 1.0)
+            except (TypeError, ValueError):
+                speed = 1.0
+            try:
+                vol_raw = request.form.get("volume")
+                volume = float(vol_raw) if vol_raw not in (None, "") else 0.0
+            except (TypeError, ValueError):
+                volume = 0.0
+
+            msg, status_type, url = self._test_voice_preview(
+                api_key=request.form.get("api_key") or "",
+                model=request.form.get("model") or "s3-pro-free",
+                voice=request.form.get("voice") or "",
+                language=request.form.get("language") or "",
+                speed=speed,
+                volume=volume,
+            )
+            if url:
+                return jsonify(ok=True, message=msg, preview_url=url)
+            code = 400 if status_type == "danger" else 500
+            return jsonify(ok=False, error=msg), code
+
     def admin(self, request):
         settings = SettingsForm()
         api_key = self.config.get("api_key", "")
@@ -44,7 +82,6 @@ class FishTTS(BasePlugin):
 
         status = None
         status_type = "info"
-        preview_url = None
 
         if request.method == "POST":
             api_key_form = request.form.get("api_key") or api_key
@@ -74,10 +111,12 @@ class FishTTS(BasePlugin):
             if action == "clear_cache":
                 # очистка кэша без сохранения настроек; CSRF через форму
                 try:
-                    from flask_wtf.csrf import validate_csrf
-
                     validate_csrf(request.form.get("csrf_token"))
-                    status, status_type = self._clear_audio_cache()
+                    form_key = request.form.get("api_key", api_key)
+                    form_lang = request.form.get("language", language)
+                    status, status_type = self._clear_audio_cache(
+                        api_key=form_key, language=form_lang
+                    )
                 except Exception as e:
                     self.logger.warning("Очистка кэша: %s", e)
                     status = f"Ошибка очистки кэша: {e}"
@@ -109,63 +148,47 @@ class FishTTS(BasePlugin):
                     current_voice=settings.voice.data or current_voice,
                 )
             elif settings.validate_on_submit():
-                if action == "test":
-                    # без saveConfig — тест по значениям формы
-                    status, status_type, preview_url = self._test_voice_preview(
-                        api_key=settings.api_key.data,
-                        model=settings.model.data,
-                        voice=settings.voice.data,
-                        language=settings.language.data or "",
-                        speed=float(settings.speed.data or 1.0),
-                        volume=float(
-                            settings.volume.data
-                            if settings.volume.data is not None
-                            else 0.0
-                        ),
-                    )
-                    # оставить в форме выбранные (ещё не сохранённые) значения
-                    settings.voice.choices = load_voice_choices(
-                        settings.api_key.data,
-                        language=settings.language.data or None,
-                        current_voice=settings.voice.data,
-                    )
-                else:
-                    self.config["api_key"] = settings.api_key.data
-                    self.config["model"] = settings.model.data
-                    self.config["voice"] = settings.voice.data
-                    self.config["language"] = settings.language.data or ""
-                    self.config["speed"] = float(settings.speed.data or 1.0)
-                    self.config["volume"] = float(
-                        settings.volume.data
-                        if settings.volume.data is not None
-                        else 0.0
-                    )
-                    self.saveConfig()
-                    settings.voice.choices = load_voice_choices(
-                        self.config["api_key"],
-                        language=self.config.get("language") or None,
-                        current_voice=self.config.get("voice"),
-                    )
-                    settings.voice.data = self.config.get("voice", "")
-                    status = "Settings saved"
-                    status_type = "success"
+                self.config["api_key"] = settings.api_key.data
+                self.config["model"] = settings.model.data
+                self.config["voice"] = settings.voice.data
+                self.config["language"] = settings.language.data or ""
+                self.config["speed"] = float(settings.speed.data or 1.0)
+                self.config["volume"] = float(
+                    settings.volume.data
+                    if settings.volume.data is not None
+                    else 0.0
+                )
+                self.saveConfig()
+                settings.voice.choices = load_voice_choices(
+                    self.config["api_key"],
+                    language=self.config.get("language") or None,
+                    current_voice=self.config.get("voice"),
+                )
+                settings.voice.data = self.config.get("voice", "")
+                status = "Settings saved"
+                status_type = "success"
 
         content = {
             "form": settings,
             "status": status,
             "status_type": status_type,
-            "preview_url": preview_url,
         }
         return self.render("main_ftts.html", content)
 
-    def _clear_audio_cache(self):
-        """Удалить каталог кэша FishTTS (синтез + превью)."""
+    def _clear_audio_cache(self, api_key: str = "", language: str = ""):
+        """Удалить файловый кэш аудио и in-memory список голосов."""
         from app.core.lib.cache import getCacheDir
 
+        if api_key:
+            invalidate_voice_cache(api_key, language or None)
+            # также сброс без фильтра языка
+            if language:
+                invalidate_voice_cache(api_key, None)
+
         cache_dir = os.path.join(getCacheDir(), self.name)
-        if not os.path.isdir(cache_dir):
-            return "Кэш FishTTS уже пуст", "info"
-        clearCache(self.name)
+        had_files = os.path.isdir(cache_dir)
+        if had_files:
+            clearCache(self.name)
         return "Кэш FishTTS очищен", "success"
 
     def _test_voice_preview(
