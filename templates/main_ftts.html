@@ -48,6 +48,11 @@
         {{ form.volume(class="form-control", step="1", min="-20", max="20") }}
         <div class="form-text">Prosody volume (−20…20). Default 0.</div>
     </div>
+    <div class="mb-3">
+        {{ form.timeout.label(class="form-label") }}
+        {{ form.timeout(class="form-control", step="30", min="30", max="1800") }}
+        <div class="form-text">HTTP/read timeout for Fish Audio TTS (30–1800 sec). Default 600. Increase if you get APITimeoutError.</div>
+    </div>
     <button type="submit" name="action" value="save" class="btn btn-primary">Submit</button>
     <button type="submit" name="action" value="clear_cache" class="btn btn-outline-danger ms-2"
             onclick="return confirm('Очистить кэш FishTTS?');">Clear cache</button>

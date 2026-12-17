@@ -56,4 +56,9 @@ class SettingsForm(FlaskForm):
         validators=[Optional(), NumberRange(min=-20.0, max=20.0)],
         default=0.0,
     )
+    timeout = FloatField(
+        "Timeout (sec)",
+        validators=[Optional(), NumberRange(min=30.0, max=1800.0)],
+        default=600.0,
+    )
     submit = SubmitField("Submit")

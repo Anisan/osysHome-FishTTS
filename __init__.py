@@ -11,6 +11,8 @@ from app.core.lib.common import playSound
 from app.core.lib.cache import saveToCache, findInCache, clearCache
 
 _PREVIEW_FILE = "admin_preview.mp3"
+# SDK по умолчанию 240 с на каждый wait (между чанками); free-tier часто медленнее
+_DEFAULT_TTS_TIMEOUT = 600.0
 
 
 class FishTTS(BasePlugin):
@@ -60,6 +62,15 @@ class FishTTS(BasePlugin):
                 volume = float(vol_raw) if vol_raw not in (None, "") else 0.0
             except (TypeError, ValueError):
                 volume = 0.0
+            try:
+                to_raw = request.form.get("timeout")
+                timeout = (
+                    float(to_raw)
+                    if to_raw not in (None, "")
+                    else self._tts_timeout()
+                )
+            except (TypeError, ValueError):
+                timeout = self._tts_timeout()
 
             msg, status_type, url = self._test_voice_preview(
                 api_key=request.form.get("api_key") or "",
@@ -68,6 +79,7 @@ class FishTTS(BasePlugin):
                 language=request.form.get("language") or "",
                 speed=speed,
                 volume=volume,
+                timeout=timeout,
             )
             if url:
                 return jsonify(ok=True, message=msg, preview_url=url)
@@ -106,6 +118,9 @@ class FishTTS(BasePlugin):
             settings.language.data = language
             settings.speed.data = float(self.config.get("speed", 1.0))
             settings.volume.data = float(self.config.get("volume", 0.0))
+            settings.timeout.data = float(
+                self.config.get("timeout", _DEFAULT_TTS_TIMEOUT)
+            )
         else:
             action = request.form.get("action", "save")
             if action == "clear_cache":
@@ -142,6 +157,14 @@ class FishTTS(BasePlugin):
                     )
                 except (TypeError, ValueError):
                     settings.volume.data = 0.0
+                try:
+                    settings.timeout.data = float(
+                        request.form.get("timeout")
+                        if request.form.get("timeout") not in (None, "")
+                        else self.config.get("timeout", _DEFAULT_TTS_TIMEOUT)
+                    )
+                except (TypeError, ValueError):
+                    settings.timeout.data = _DEFAULT_TTS_TIMEOUT
                 settings.voice.choices = load_voice_choices(
                     settings.api_key.data or api_key,
                     language=settings.language.data or language,
@@ -157,6 +180,11 @@ class FishTTS(BasePlugin):
                     settings.volume.data
                     if settings.volume.data is not None
                     else 0.0
+                )
+                self.config["timeout"] = float(
+                    settings.timeout.data
+                    if settings.timeout.data is not None
+                    else _DEFAULT_TTS_TIMEOUT
                 )
                 self.saveConfig()
                 settings.voice.choices = load_voice_choices(
@@ -192,7 +220,7 @@ class FishTTS(BasePlugin):
         return "Кэш FishTTS очищен", "success"
 
     def _test_voice_preview(
-        self, *, api_key, model, voice, language, speed, volume
+        self, *, api_key, model, voice, language, speed, volume, timeout=None
     ):
         """Синтез в кэш и URL для <audio> в админке (не через say/playSound)."""
         if not api_key:
@@ -214,6 +242,7 @@ class FishTTS(BasePlugin):
             language=language or None,
             speed=speed,
             volume=volume,
+            timeout=timeout,
         )
         if not audio_data:
             return "Ошибка синтеза — смотрите лог FishTTS", "danger", None
@@ -222,8 +251,24 @@ class FishTTS(BasePlugin):
         url = f"/FishTTS/preview.mp3?t={int(time.time())}"
         return f"Превью готово (voice={voice})", "success", url
 
+    def _tts_timeout(self) -> float:
+        """Таймаут HTTP/read для Fish Audio (сек.)."""
+        try:
+            return float(self.config.get("timeout", _DEFAULT_TTS_TIMEOUT))
+        except (TypeError, ValueError):
+            return _DEFAULT_TTS_TIMEOUT
+
     def _synthesize(
-        self, message, *, api_key, model, voice, language, speed, volume
+        self,
+        message,
+        *,
+        api_key,
+        model,
+        voice,
+        language,
+        speed,
+        volume,
+        timeout=None,
     ):
         """Запрос к Fish Audio TTS. Возвращает bytes или None."""
         try:
@@ -235,15 +280,24 @@ class FishTTS(BasePlugin):
             )
             return None
 
+        if timeout is None:
+            timeout = self._tts_timeout()
+        else:
+            try:
+                timeout = float(timeout)
+            except (TypeError, ValueError):
+                timeout = self._tts_timeout()
         try:
-            client = FishAudio(api_key=api_key)
+            client = FishAudio(api_key=api_key, timeout=timeout)
             kwargs = {
                 "text": message,
                 "format": "mp3",
                 "model": model,
                 "reference_id": voice,
                 "speed": speed,
+                "latency": "balanced",
                 "config": TTSConfig(prosody=Prosody(speed=speed, volume=volume)),
+                "request_options": {"timeout": timeout},
             }
             if language:
                 kwargs["language"] = language
